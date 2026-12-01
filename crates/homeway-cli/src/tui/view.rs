@@ -43,6 +43,25 @@ impl Theme {
                 green: Color::Rgb(112, 205, 162),
                 amber: Color::Rgb(242, 194, 107),
                 red: Color::Rgb(234, 130, 135),
+                // ANSI 16 色与深色背景解耦外层终端色板，避免浅色终端/默认暗蓝在黑底不可读。
+                ansi: [
+                    Color::Rgb(36, 43, 56),    // 0 black
+                    Color::Rgb(234, 130, 135), // 1 red
+                    Color::Rgb(112, 205, 162), // 2 green
+                    Color::Rgb(242, 194, 107), // 3 yellow
+                    Color::Rgb(109, 185, 255), // 4 blue
+                    Color::Rgb(204, 158, 248), // 5 magenta
+                    Color::Rgb(104, 211, 226), // 6 cyan
+                    Color::Rgb(221, 226, 234), // 7 white
+                    Color::Rgb(139, 151, 169), // 8 bright black
+                    Color::Rgb(245, 160, 164), // 9 bright red
+                    Color::Rgb(142, 224, 185), // 10 bright green
+                    Color::Rgb(250, 214, 142), // 11 bright yellow
+                    Color::Rgb(145, 206, 255), // 12 bright blue
+                    Color::Rgb(222, 186, 255), // 13 bright magenta
+                    Color::Rgb(138, 228, 239), // 14 bright cyan
+                    Color::Rgb(245, 248, 252), // 15 bright white
+                ],
             },
             Self::Light => Palette {
                 bg: Color::Rgb(248, 250, 253),
@@ -54,6 +73,24 @@ impl Theme {
                 green: Color::Rgb(25, 127, 86),
                 amber: Color::Rgb(155, 102, 5),
                 red: Color::Rgb(182, 48, 64),
+                ansi: [
+                    Color::Rgb(32, 43, 59),    // 0 black
+                    Color::Rgb(182, 48, 64),   // 1 red
+                    Color::Rgb(25, 127, 86),   // 2 green
+                    Color::Rgb(155, 102, 5),   // 3 yellow
+                    Color::Rgb(24, 102, 173),  // 4 blue
+                    Color::Rgb(124, 60, 168),  // 5 magenta
+                    Color::Rgb(14, 116, 136),  // 6 cyan
+                    Color::Rgb(216, 225, 236), // 7 white
+                    Color::Rgb(98, 112, 131),  // 8 bright black
+                    Color::Rgb(196, 40, 58),   // 9 bright red
+                    Color::Rgb(15, 126, 80),   // 10 bright green
+                    Color::Rgb(148, 95, 4),    // 11 bright yellow
+                    Color::Rgb(28, 110, 188),  // 12 bright blue
+                    Color::Rgb(138, 66, 186),  // 13 bright magenta
+                    Color::Rgb(14, 122, 144),  // 14 bright cyan
+                    Color::Rgb(255, 255, 255), // 15 bright white
+                ],
             },
         }
     }
@@ -70,6 +107,7 @@ struct Palette {
     green: Color,
     amber: Color,
     red: Color,
+    ansi: [Color; 16],
 }
 
 const ITEM_HEIGHT: u16 = 2;
@@ -791,9 +829,10 @@ pub(super) fn draw(
     geometry
 }
 
-fn terminal_color(color: vt::Color, default: Color) -> Color {
+fn terminal_color(color: vt::Color, default: Color, p: Palette) -> Color {
     match color {
         vt::Color::None => default,
+        vt::Color::Palette(index @ 0..=15) => p.ansi[usize::from(index)],
         vt::Color::Palette(index) => Color::Indexed(index),
         vt::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
     }
@@ -1010,8 +1049,8 @@ fn draw_terminal(
             }
             let clipped_wide = cell.width == 2 && x + 1 >= usize::from(area.width);
             let mut style = Style::default()
-                .fg(terminal_color(cell.fg, p.fg))
-                .bg(terminal_color(cell.bg, p.bg));
+                .fg(terminal_color(cell.fg, p.fg, p))
+                .bg(terminal_color(cell.bg, p.bg, p));
             for (bit, modifier) in [
                 (vt::attr::BOLD, Modifier::BOLD),
                 (vt::attr::ITALIC, Modifier::ITALIC),
@@ -1973,7 +2012,7 @@ mod tests {
         assert_eq!(buffer[(0, 0)].symbol(), "中");
         assert_eq!(buffer[(2, 0)].symbol(), "X");
         assert_eq!(buffer[(3, 0)].symbol(), " ");
-        assert_eq!(buffer[(3, 0)].bg, Color::Indexed(4));
+        assert_eq!(buffer[(3, 0)].bg, Theme::Dark.palette().ansi[4]);
         assert_eq!(
             buffer[(0, 1)].symbol(),
             "B",
@@ -2872,13 +2911,17 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(0, 0)].symbol(), "A");
         assert_eq!(buffer[(1, 0)].symbol(), " ");
-        assert_eq!(buffer[(0, 0)].fg, Color::Indexed(1));
+        assert_eq!(buffer[(0, 0)].fg, Theme::Dark.palette().ansi[1]);
         assert_eq!(
             buffer[(1, 0)].fg,
             Theme::Dark.palette().fg,
             "TAB仅写格符号，不继承当前SGR前景"
         );
-        assert_eq!(buffer[(1, 0)].bg, Color::Indexed(4), "原网格背景色必须保留");
+        assert_eq!(
+            buffer[(1, 0)].bg,
+            Theme::Dark.palette().ansi[4],
+            "原网格背景色必须保留"
+        );
         assert_eq!(
             buffer[(8, 0)].symbol(),
             "B",
@@ -2894,10 +2937,10 @@ mod tests {
         assert_eq!(buffer[(0, 0)].symbol(), "C");
         assert_eq!(
             buffer[(1, 0)].bg,
-            Color::Indexed(4),
+            Theme::Light.palette().ansi[4],
             "未覆盖的原TAB格背景保留"
         );
-        assert_eq!(buffer[(0, 0)].fg, Color::Indexed(2));
+        assert_eq!(buffer[(0, 0)].fg, Theme::Light.palette().ansi[2]);
         assert_eq!(buffer[(8, 0)].symbol(), "D");
         assert_eq!(vt.rows()[0].cells[1].symbol, "\t");
     }
@@ -3882,8 +3925,101 @@ mod tests {
         );
         assert_eq!(
             buffer[(geometry.terminal.x + 8, geometry.terminal.y)].fg,
-            Color::Indexed(1)
+            Theme::Dark.palette().ansi[1]
         );
+    }
+
+    #[test]
+    fn ansi16_maps_to_readable_theme_rgb_while_preserving_256_rgb_and_modifiers() {
+        fn luminance(color: Color) -> f64 {
+            let Color::Rgb(r, g, b) = color else {
+                panic!("expected RGB color, got {color:?}");
+            };
+            let chan = |v: u8| {
+                let s = f64::from(v) / 255.0;
+                if s <= 0.03928 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b)
+        }
+        fn contrast(a: Color, b: Color) -> f64 {
+            let (la, lb) = (luminance(a), luminance(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+
+        let dark = Theme::Dark.palette();
+        let light = Theme::Light.palette();
+        for index in 1..=15 {
+            assert!(
+                contrast(dark.ansi[index], dark.bg) >= 4.5,
+                "Dark ANSI {index} contrast {:.2} < 4.5",
+                contrast(dark.ansi[index], dark.bg)
+            );
+        }
+        for index in (0..=6).chain(8..=14) {
+            assert!(
+                contrast(light.ansi[index], light.bg) >= 4.5,
+                "Light ANSI {index} contrast {:.2} < 4.5",
+                contrast(light.ansi[index], light.bg)
+            );
+        }
+        assert_ne!(dark.ansi[4], light.ansi[4]);
+
+        for theme in [Theme::Dark, Theme::Light] {
+            let p = theme.palette();
+            for index in 0..=15u8 {
+                assert_eq!(
+                    terminal_color(vt::Color::Palette(index), p.fg, p),
+                    p.ansi[usize::from(index)]
+                );
+            }
+            for index in [16u8, 33, 196, 232, 255] {
+                assert_eq!(
+                    terminal_color(vt::Color::Palette(index), p.fg, p),
+                    Color::Indexed(index)
+                );
+            }
+            assert_eq!(
+                terminal_color(vt::Color::Rgb(12, 34, 56), p.fg, p),
+                Color::Rgb(12, 34, 56)
+            );
+            assert_eq!(terminal_color(vt::Color::None, p.fg, p), p.fg);
+        }
+
+        let mut vt = SessionVt::new(20, 2, 10).unwrap();
+        vt.write(
+            b"\x1b[1;34mB\x1b[0m\x1b[2;94mD\x1b[0m\x1b[7;34mI\x1b[0m\x1b[38;5;208mX\x1b[0m\x1b[38;2;1;2;3mR\x1b[0m",
+        );
+        let mut terminal = Terminal::new(TestBackend::new(20, 2)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                draw_vt_terminal(frame, area, &mut vt, dark, false);
+                highlight_selection(
+                    frame,
+                    area,
+                    &[selection::Span {
+                        row: 0,
+                        start: 2,
+                        end: 3,
+                    }],
+                    dark,
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 0)].fg, dark.ansi[4]);
+        assert!(buffer[(0, 0)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(1, 0)].fg, dark.ansi[12]);
+        assert!(buffer[(1, 0)].modifier.contains(Modifier::DIM));
+        assert_eq!(buffer[(2, 0)].fg, dark.bg);
+        assert_eq!(buffer[(2, 0)].bg, dark.accent);
+        assert!(!buffer[(2, 0)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(buffer[(3, 0)].fg, Color::Indexed(208));
+        assert_eq!(buffer[(4, 0)].fg, Color::Rgb(1, 2, 3));
     }
 
     #[test]
