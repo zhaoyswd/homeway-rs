@@ -598,6 +598,26 @@ supervisor 退避重建（角色失败 = 进程退出靠 launchd/nohup 拉回）
 
 ## 判据变更记录（政策 + 登记表）
 
+### 2026-12-01：PTY 强制终端标记追加 `HERDR_ENV=1` 与剪贴板转发即时唤醒
+
+- 从：会话 PTY 环境（`term/pty.rs::term_login_env`）仅注入 `SHELL`/`TERM`/`COLORTERM`/
+  `TERM_PROGRAM=Tailcat`/`TERM_PROGRAM_VERSION`/`TERM_SESSION_ID=tailcat-<名>`；`pump_loop`
+  在 `clip_tx.try_send` 之前锁内唤醒 `surf_wake`，纯 OSC 52 输出存在先空读 `clip_rx` 后落入
+  500ms 轮询等待的时序窗口。
+- 到：`term_login_env` 追加强制标记 `HERDR_ENV=1`（仍不注入 `SSH_*` 或 `TMUX`）；`pump_loop`
+  在 `clip_tx.try_send` 成功入队后（存在 surface 腿时）再唤醒一次 `surf_wake`。
+- 原因：Codex CLI（实核 0.172.0 `clipboard_copy`）在无 `TMUX`/`HERDR_ENV=1`/`SSH_*` 时，
+  本机原生 `NSPasteboard` 返回成功即跳过 OSC 52；而 `homeway` 后台守护或远端主机上的
+  `NSPasteboard` 不触达用户前台桌面剪贴板，导致 Codex 提示“复制成功”但前台剪贴板未更新且
+  TUI 未收到 `Op::CLIPBOARD`。选择 `HERDR_ENV=1` 可触发标准 `\x1b]52;c;<b64>\x07`，避免
+  `TMUX` 的 DCS 包装（`alacritty_terminal` 不解包）与 `SSH_*` 对粘贴/提示符/OAuth 的副作用。
+- 影响面：新创建的 PTY 子进程环境与 surface 腿 `Op::CLIPBOARD` 延迟；不改 wire 帧、
+  `fixtures/`、既有判据行或行为常量。已知取舍：若用户仅用 `homeway term attach`（raw 腿）在
+  不支持 OSC 52 的 Apple Terminal.app 中直连本机，Codex 仍会尝试原生剪贴板并追加 OSC 52
+  （Terminal.app 忽略后者）；`homeway` TUI、WebServe 及支持 OSC 52 的终端均受益。详细评审与
+  验证见 `docs/reviews/2026-12-01-codex-osc52-clipboard.md`。
+
+
 ### 2026-11-14：WG 残留门允许唯一受控终端补丁
 
 - 从：`tools/check-wg-removed.sh` ④以文本grep禁止根manifest任何 `[patch.crates-io]` 节。

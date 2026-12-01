@@ -775,10 +775,7 @@ impl SessRt {
     }
 
     fn wake_surface(&self) {
-        let (m, cv) = &*self.surf_wake;
-        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
-        *g = g.wrapping_add(1);
-        cv.notify_all();
+        wake_surf(&self.surf_wake);
     }
 
     /// 会话当前尺寸（epoch 表尾——note_size 恒在尺寸变化时记录；类型保证非 0 且在限内）。
@@ -789,6 +786,13 @@ impl SessRt {
             .map(|e| e.size)
             .unwrap_or(Size::DEFAULT)
     }
+}
+
+fn wake_surf(wake: &(Mutex<u32>, Condvar)) {
+    let (m, cv) = wake;
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    *g = g.wrapping_add(1);
+    cv.notify_all();
 }
 
 /// 服务全局状态（一把锁；Go「会话锁 × N + 服务锁」的收敛面——锁内不做任何 I/O）。
@@ -2458,12 +2462,7 @@ impl TermService {
             let mut clip_loads: Vec<ClipLoad> = Vec::new();
             #[allow(unused_assignments)]
             let mut clip_cache: Option<String> = None;
-            let (clip_tx, resp_tx, resp_dropped, clip_dropped): (
-                SyncSender<String>,
-                SyncSender<PtyInject>,
-                Arc<AtomicU64>,
-                Arc<AtomicU64>,
-            ) = {
+            let (clip_tx, resp_tx, resp_dropped, clip_dropped, clip_wake) = {
                 let mut guard = self.lock_state();
                 let st = &mut *guard;
                 let active = st.registry.session(name).and_then(|session| session.active);
@@ -2494,17 +2493,20 @@ impl TermService {
                     }
                 }
                 clip_cache = rt.clip_cache.clone();
+                let any_surface = rt.any_surface();
+                let clip_wake = (clip_store.is_some() && any_surface)
+                    .then(|| Arc::clone(&rt.surf_wake));
                 let txs = (
                     rt.clip_tx.clone(),
                     rt.resp_tx.clone(),
                     Arc::clone(&rt.resp_dropped),
                     Arc::clone(&rt.clip_dropped),
+                    clip_wake,
                 );
                 rt.content_seq += 1;
                 let now = now_ms();
                 rt.count_out(n, now);
                 rt.last_active_ms = now;
-                let any_surface = rt.any_surface();
                 if any_surface {
                     rt.wake_surface();
                 }
@@ -2558,7 +2560,13 @@ impl TermService {
             }
             if let Some(text) = clip_store {
                 // 满/无消费者：宁可拒绝，也不阻塞 VT 流（F6：丢弃计数 + 节流日志）
-                if clip_tx.try_send(text).is_err() {
+                if clip_tx.try_send(text).is_ok() {
+                    // 锁内 wake_surface 先于 try_send；入队后再唤醒一次避免 surface_loop
+                    // 先空读 clip_rx 而回落 500ms 轮询等待。
+                    if let Some(wake) = clip_wake {
+                        wake_surf(&wake);
+                    }
+                } else {
                     count_drop(&clip_dropped, &self.logf, name, "剪贴板写", "");
                 }
             }
@@ -2687,6 +2695,9 @@ impl TermService {
                     break; // MIN 窗内无新唤醒 ⇒ flush
                 }
                 last = Instant::now();
+            }
+            while let Ok(text) = clip_rx.try_recv() {
+                self.forward_clipboard(name, sess_gen, &text);
             }
             self.flush_surface(name, sess_gen);
         }
@@ -7654,6 +7665,67 @@ mod tests {
         assert_eq!(svc.leg_missing_input_drops.load(Ordering::Relaxed), 3);
         let logs = lines.lock().unwrap().join("\n");
         assert_eq!(logs.matches("收到无主腿输入").count(), 1, "节流：前三跳只首跳出声");
+        svc.close();
+    }
+
+    #[test]
+    fn osc52_only_write_after_idle_delivers_clipboard_promptly_and_pty_sets_herdr_env() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        // 核验真实 PTY 环境带 HERDR_ENV=1，待唤醒后只写一条 OSC 52 到 /dev/tty（同 Codex）。
+        let cmd = concat!(
+            "stty -echo; ",
+            "printf 'HERDR=%s\\r\\n' \"$HERDR_ENV\"; ",
+            "IFS= read -r _line; ",
+            "printf '\\033]52;c;Y29kZXgt5aSN5Yi2\\007' >/dev/tty; ",
+            "sleep 5"
+        );
+        let cfg = TermConfig { shell: Some(cmd.into()), ..TermConfig::default() };
+        let svc = svc_with(cfg, Arc::clone(&lines));
+        let (ln, path) = start_listener();
+        {
+            let svc = Arc::clone(&svc);
+            std::thread::spawn(move || svc.serve(ln));
+        }
+        let mut c = Client::connect(&path);
+        let tail = frames::enc_hello_tail(
+            frames::caps::SURFACE | frames::caps::KEY_ALT_ESC_PREFIX,
+            "clip-wake",
+        );
+        c.send(Op::HELLO, &frames::enc_hello(80, 24, hello_flags::CREATE, "osc52-wake", &tail));
+        c.expect(Op::ATTACHED, 5);
+        c.expect(Op::SNAPSHOT_DONE, 5);
+        // 等待 shell 打印 HERDR=1 并让 surface_loop 回到空闲等待态。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_env = false;
+        while Instant::now() < deadline {
+            if svc
+                .lock_state()
+                .sessions
+                .get_mut("osc52-wake")
+                .and_then(|rt| rt.vt.as_mut())
+                .is_some_and(|vt| vt.plain_text().contains("HERDR=1"))
+            {
+                saw_env = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_env, "真实 PTY 会话应注入 HERDR_ENV=1");
+        std::thread::sleep(Duration::from_millis(120));
+
+        let started = Instant::now();
+        c.send(Op::DATA, b"\n");
+        let clip = c.expect(Op::CLIPBOARD, 5);
+        let elapsed = started.elapsed();
+        let (kind, text) = crate::term::codec::dec_clipboard(&clip.payload).expect("有效 CLIPBOARD 载荷");
+        assert_eq!(kind, crate::term::codec::clip_kind::WRITE);
+        assert_eq!(text, "codex-复制".as_bytes());
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "纯 OSC 52 应即时唤醒 surface_loop（实际 {:?}，避免回落 500ms 轮询）",
+            elapsed
+        );
+        drop(c);
         svc.close();
     }
 

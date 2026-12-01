@@ -8,7 +8,7 @@
 //!
 //! 环境白名单（身份/家目录/临时目录/语言/PATH + SSH_AUTH_SOCK 保 ssh-agent 转发）
 //! 加强制终端标记（TERM=xterm-256color、COLORTERM=truecolor、TERM_PROGRAM=Tailcat、
-//! TERM_SESSION_ID=tailcat-会话名）。cwd=$HOME。
+//! TERM_PROGRAM_VERSION、TERM_SESSION_ID=tailcat-会话名、HERDR_ENV=1）。cwd=$HOME。
 
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
@@ -180,9 +180,10 @@ pub fn login_shell() -> String {
 }
 
 /// 构造 PTY 子进程环境：白名单 + 强制终端标记。
-/// 返回 `(key, value)` 序（白名单序 + 追加标记序，与 Go 逐字节同序）。
+/// 返回 `(key, value)` 序（白名单序 + 追加标记序；较 Go 基线追加 `HERDR_ENV=1`，
+/// 让 Codex 等仅在托管/远端终端标志下发 OSC 52 的 TUI 应用经终端回传剪贴板）。
 pub fn term_login_env(shell: &str, session_id: &str) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = Vec::with_capacity(ENV_KEEP.len() + 8);
+    let mut env: Vec<(String, String)> = Vec::with_capacity(ENV_KEEP.len() + 9);
     let mut have_path = false;
     let mut have_home = false;
     for k in ENV_KEEP {
@@ -211,6 +212,9 @@ pub fn term_login_env(shell: &str, session_id: &str) -> Vec<(String, String)> {
     env.push(("TERM_PROGRAM".to_string(), "Tailcat".to_string()));
     env.push(("TERM_PROGRAM_VERSION".to_string(), BUILD_TAG.to_string()));
     env.push(("TERM_SESSION_ID".to_string(), session_id.to_string()));
+    // Codex 等 TUI 在无 SSH_*/TMUX 时若本机原生剪贴板返回 Ok 不会发 OSC 52；
+    // 置 HERDR_ENV=1 触发标准 OSC 52（\x1b]52;c;...\x07）而不引入 SSH/tmux 副作用。
+    env.push(("HERDR_ENV".to_string(), "1".to_string()));
     env
 }
 
@@ -655,14 +659,20 @@ mod tests {
         assert_eq!(get("COLORTERM"), "truecolor");
         assert_eq!(get("TERM_PROGRAM"), "Tailcat");
         assert_eq!(get("TERM_SESSION_ID"), "tailcat-t1");
+        assert_eq!(get("HERDR_ENV"), "1");
         assert_eq!(get("SHELL"), "/bin/zsh");
         // 白名单外的不进（用进程环境里几乎必有的 HOME 验证键面，别的键不测值）
         assert!(env.iter().all(|(k, _)| {
             ENV_KEEP.contains(&k.as_str())
                 || matches!(
                     k.as_str(),
-                    "SHELL" | "TERM" | "COLORTERM" | "TERM_PROGRAM" | "TERM_PROGRAM_VERSION"
+                    "SHELL"
+                        | "TERM"
+                        | "COLORTERM"
+                        | "TERM_PROGRAM"
+                        | "TERM_PROGRAM_VERSION"
                         | "TERM_SESSION_ID"
+                        | "HERDR_ENV"
                 )
         }));
         // PATH/HOME 至少有一个（服务进程环境带其一，或按回退补齐）

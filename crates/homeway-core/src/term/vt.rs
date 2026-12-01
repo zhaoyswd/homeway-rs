@@ -2754,4 +2754,38 @@ mod tests {
             assert_eq!(bits.to_string(), row[16], "{key}: 模式位");
         }
     }
+
+    #[test]
+    fn osc52_clipboard_store_handles_bel_st_empty_split_and_sync() {
+        let mut vt = SessionVt::new(80, 24, 100).unwrap();
+        let take_stores = |vt: &mut SessionVt| -> Vec<String> {
+            vt.take_clip_events()
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    ClipEvt::Store(s) => Some(s),
+                    ClipEvt::Load(_) => None,
+                })
+                .collect()
+        };
+
+        // BEL 终结 + ST 终结 + 空写（清空剪贴板）+ primary 选择忽略
+        vt.write(b"\x1b]52;c;aGVsbG8=\x07");
+        vt.write(b"\x1b]52;c;5Lit5paH\x1b\\");
+        vt.write(b"\x1b]52;c;\x07");
+        vt.write(b"\x1b]52;p;aWdub3Jl\x07");
+        assert_eq!(
+            take_stores(&mut vt),
+            vec!["hello".to_string(), "中文".to_string(), String::new()]
+        );
+
+        // 跨块分片 + ?2026h 同步输出包裹
+        vt.write(b"\x1b]52;c;c3Bs");
+        assert!(take_stores(&mut vt).is_empty());
+        vt.write(b"aXQ=\x07");
+        vt.write(b"\x1b[?2026h\x1b]52;c;c3luYw==\x1b\\\x1b[?2026l");
+        assert_eq!(
+            take_stores(&mut vt),
+            vec!["split".to_string(), "sync".to_string()]
+        );
+    }
 }
